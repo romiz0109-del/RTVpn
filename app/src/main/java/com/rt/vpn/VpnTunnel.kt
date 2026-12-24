@@ -48,7 +48,7 @@ class VpnTunnel : VpnService() {
     private fun connect() {
         try {
             val key = getSharedPreferences("rt", MODE_PRIVATE).getString("key", "")!!
-            val config = config(Uri.parse(key))
+            val config = buildConfig(Uri.parse(key))
             tun = Builder().setSession("RT-Vpn").setMtu(1500)
                 .addAddress("10.10.0.2", 30).addRoute("0.0.0.0", 0)
                 .addAddress("fd00::2", 126).addRoute("::", 0)
@@ -64,31 +64,53 @@ class VpnTunnel : VpnService() {
             })
             core = controller
             controller.startLoop(config, tun!!.fd)
-            delay = controller.measureDelay("https://www.gstatic.com/generate_204")
+            delay = controller.measureDelay("https://gstatic.com")
             state = "on"
         } catch (e: Exception) {
-            shutdown("Не удалось подключиться. Проверьте ключ и сервер")
+            val msg = e.message ?: e.javaClass.simpleName
+            shutdown("Ошибка: $msg")
         }
     }
 
-    private fun config(u: Uri): String {
+    private fun buildConfig(u: Uri): String {
         fun q(name: String, other: String = "") = u.getQueryParameter(name) ?: other
-        val user = JSONObject().put("id", u.userInfo).put("encryption", "none")
-            .put("flow", q("flow"))
-        val server = JSONObject().put("address", u.host).put("port", u.port)
+        val user = JSONObject()
+            .put("id", u.userInfo)
+            .put("encryption", "none")
+        val flow = q("flow")
+        if (flow.isNotEmpty()) user.put("flow", flow)
+
+        val server = JSONObject()
+            .put("address", u.host)
+            .put("port", u.port)
             .put("users", JSONArray().put(user))
-        val reality = JSONObject().put("serverName", q("sni", u.host!!))
-            .put("fingerprint", q("fp", "chrome")).put("publicKey", q("pbk"))
-            .put("shortId", q("sid")).put("spiderX", q("spx", "/"))
-        val proxy = JSONObject().put("protocol", "vless")
+
+        val reality = JSONObject()
+            .put("serverName", q("sni", u.host!!))
+            .put("fingerprint", q("fp", "chrome"))
+            .put("publicKey", q("pbk"))
+            .put("shortId", q("sid"))
+            .put("spiderX", q("spx", "/"))
+
+        val proxy = JSONObject()
+            .put("protocol", "vless")
             .put("settings", JSONObject().put("vnext", JSONArray().put(server)))
-            .put("streamSettings", JSONObject().put("network", q("type", "tcp"))
-                .put("security", "reality").put("realitySettings", reality))
-        val inbound = JSONObject().put("protocol", "tun").put("port", 0)
-            .put("settings", JSONObject().put("name", "xray0").put("MTU", 1500))
+            .put("streamSettings", JSONObject()
+                .put("network", q("type", "tcp"))
+                .put("security", "reality")
+                .put("realitySettings", reality))
+
+        val inbound = JSONObject()
+            .put("tag", "socks")
+            .put("port", 10808)
+            .put("listen", "127.0.0.1")
+            .put("protocol", "socks")
+            .put("settings", JSONObject().put("udp", true))
+
         val block = JSONObject().put("protocol", "blackhole").put("tag", "block")
         val rule = JSONObject().put("type", "field").put("outboundTag", "block")
             .put("ip", JSONArray().put("::/0"))
+
         return JSONObject()
             .put("log", JSONObject().put("loglevel", "warning"))
             .put("inbounds", JSONArray().put(inbound))
