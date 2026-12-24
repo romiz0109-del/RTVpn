@@ -2,6 +2,10 @@ package com.rt.vpn
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.net.VpnService
+import android.os.Handler
+import android.os.Looper
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -56,6 +60,14 @@ class MainActivity : Activity() {
         cornerRadius = dp(18).toFloat()
     }
 
+    private fun start() {
+        startForegroundService(Intent(this, VpnTunnel::class.java))
+    }
+
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        if (request == 1 && result == RESULT_OK) start()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("rt", MODE_PRIVATE)
@@ -85,17 +97,34 @@ class MainActivity : Activity() {
         }
         button.contentDescription = "Подключить"
         button.setOnClickListener {
+            if (VpnTunnel.state != "off") {
+                startService(Intent(this, VpnTunnel::class.java).setAction("stop"))
+                return@setOnClickListener
+            }
             val value = key.text.toString().trim()
             val uri = Uri.parse(value)
-            if (uri.scheme == "vless" && uri.host != null && uri.port > 0) {
-                prefs.edit().putString("key", value).apply()
-                state.text = "Ключ принят"
-                info.text = "${uri.host}:${uri.port}\nПодключение появится на этапе 2"
-            } else {
-                state.text = "Ключ не подходит"
-                info.text = "Скопируйте ссылку vless:// целиком"
+            if (uri.scheme != "vless" || uri.host == null || uri.port <= 0 ||
+                uri.getQueryParameter("security") != "reality") {
+                VpnTunnel.error = "Нужна ссылка vless:// с Reality"
+                return@setOnClickListener
             }
+            prefs.edit().putString("key", value).apply()
+            if (android.os.Build.VERSION.SDK_INT >= 33)
+                requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 2)
+            val ask = VpnService.prepare(this)
+            if (ask != null) startActivityForResult(ask, 1) else start()
         }
+        val handler = Handler(Looper.getMainLooper())
+        handler.post(object : Runnable {
+            override fun run() {
+                val s = VpnTunnel.state
+                button.active = s == "on"
+                state.text = when (s) { "on" -> "Подключено"; "wait" -> "Подключаюсь"; else -> "Не подключено" }
+                info.text = if (s == "on") "Задержка ${VpnTunnel.delay} мс"
+                    else VpnTunnel.error.ifEmpty { "Вставьте ключ и нажмите на кнопку" }
+                if (!isDestroyed) handler.postDelayed(this, 500)
+            }
+        })
         fun wide(top: Int) = LinearLayout.LayoutParams(-1, -2).apply {
             setMargins(dp(24), dp(top), dp(24), 0)
         }
