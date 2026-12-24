@@ -64,7 +64,11 @@ class VpnTunnel : VpnService() {
             })
             core = controller
             controller.startLoop(config, tun!!.fd)
-            delay = controller.measureDelay("https://gstatic.com")
+            delay = try {
+                controller.measureDelay("https://gstatic.com")
+            } catch (_: Exception) {
+                0L
+            }
             state = "on"
         } catch (e: Exception) {
             val msg = e.message ?: e.javaClass.simpleName
@@ -92,20 +96,28 @@ class VpnTunnel : VpnService() {
             .put("shortId", q("sid"))
             .put("spiderX", q("spx", "/"))
 
+        val stream = JSONObject()
+            .put("network", q("type", "tcp"))
+            .put("security", "reality")
+            .put("realitySettings", reality)
+
+        if (q("type") == "ws") {
+            stream.put("wsSettings", JSONObject().put("path", q("path", "/")))
+        } else if (q("type") == "grpc") {
+            stream.put("grpcSettings", JSONObject().put("serviceName", q("serviceName")))
+        }
+
         val proxy = JSONObject()
+            .put("tag", "proxy")
             .put("protocol", "vless")
             .put("settings", JSONObject().put("vnext", JSONArray().put(server)))
-            .put("streamSettings", JSONObject()
-                .put("network", q("type", "tcp"))
-                .put("security", "reality")
-                .put("realitySettings", reality))
+            .put("streamSettings", stream)
 
         val inbound = JSONObject()
-            .put("tag", "socks")
-            .put("port", 10808)
-            .put("listen", "127.0.0.1")
-            .put("protocol", "socks")
-            .put("settings", JSONObject().put("udp", true))
+            .put("tag", "tun-in")
+            .put("protocol", "tun")
+            .put("port", 0)
+            .put("settings", JSONObject().put("name", "xray0").put("MTU", 1500))
 
         val block = JSONObject().put("protocol", "blackhole").put("tag", "block")
         val rule = JSONObject().put("type", "field").put("outboundTag", "block")
