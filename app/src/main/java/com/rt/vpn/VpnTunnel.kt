@@ -51,7 +51,6 @@ class VpnTunnel : VpnService() {
             error = ""
             notifyUser()
             acquireLock()
-            registerNetworkWatcher()
             thread { connect() }
         }
         return START_STICKY
@@ -66,11 +65,18 @@ class VpnTunnel : VpnService() {
         } catch (_: Exception) {}
     }
 
-    private fun registerNetworkWatcher() {
+    private fun bindToPhysicalNetwork() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val active = cm.activeNetwork
+                if (active != null) {
+                    setUnderlyingNetworks(arrayOf(active))
+                }
+            }
             val req = NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
@@ -98,7 +104,7 @@ class VpnTunnel : VpnService() {
         val notif = Notification.Builder(this, "vpn")
             .setSmallIcon(R.drawable.icon)
             .setContentTitle("SEREN.NET • Защита активна")
-            .setContentText("Протокол XTLS-Reality (Mobile/Wi-Fi)")
+            .setContentText("Протокол XTLS-Reality (LTE / Wi-Fi)")
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Отключить", stopIntent).build())
             .build()
@@ -120,7 +126,7 @@ class VpnTunnel : VpnService() {
             val config = buildConfig(uri, smartMode)
             val builder = Builder()
                 .setSession("SEREN.NET")
-                .setMtu(1280)
+                .setMtu(1200)
                 .addAddress("10.10.0.2", 30)
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer("1.1.1.1")
@@ -133,6 +139,7 @@ class VpnTunnel : VpnService() {
             }
 
             tun = builder.establish() ?: throw IllegalStateException("Нет системного разрешения на VPN")
+            bindToPhysicalNetwork()
 
             go.Seq.setContext(applicationContext)
             Libv2ray.initCoreEnv(filesDir.absolutePath, "")
@@ -182,7 +189,7 @@ class VpnTunnel : VpnService() {
             .put("network", q("type", "tcp"))
             .put("security", "reality")
             .put("realitySettings", reality)
-            .put("sockopt", JSONObject().put("tcpFastOpen", true).put("tcpKeepAliveInterval", 15))
+            .put("sockopt", JSONObject().put("tcpFastOpen", false).put("tcpKeepAliveInterval", 10))
 
         if (q("type") == "ws") {
             stream.put("wsSettings", JSONObject().put("path", q("path", "/")))
@@ -196,6 +203,7 @@ class VpnTunnel : VpnService() {
             .put("settings", vlessSettings)
             .put("streamSettings", stream)
 
+        val dnsOut = JSONObject().put("protocol", "dns").put("tag", "dns-out")
         val direct = JSONObject().put("protocol", "freedom").put("tag", "direct")
         val block = JSONObject().put("protocol", "blackhole").put("tag", "block")
 
@@ -203,9 +211,14 @@ class VpnTunnel : VpnService() {
             .put("tag", "tun-in")
             .put("protocol", "tun")
             .put("port", 0)
-            .put("settings", JSONObject().put("name", "xray0").put("MTU", 1280))
+            .put("settings", JSONObject().put("name", "xray0").put("MTU", 1200))
+            .put("sniffing", JSONObject().put("enabled", true).put("destOverride", JSONArray().put("http").put("tls").put("quic")))
+
+        val dnsConfig = JSONObject()
+            .put("servers", JSONArray().put("https://1.1.1").put("8.8.8.8"))
 
         val rules = JSONArray()
+        rules.put(JSONObject().put("type", "field").put("inboundTag", JSONArray().put("tun-in")).put("port", 53).put("outboundTag", "dns-out"))
         rules.put(JSONObject().put("type", "field").put("outboundTag", "block").put("ip", JSONArray().put("::/0")))
         rules.put(JSONObject().put("type", "field").put("outboundTag", "direct").put("ip", JSONArray().put("10.0.0.0/8").put("172.16.0.0/12").put("192.168.0.0/16")))
 
@@ -218,9 +231,10 @@ class VpnTunnel : VpnService() {
 
         return JSONObject()
             .put("log", JSONObject().put("loglevel", "warning"))
+            .put("dns", dnsConfig)
             .put("inbounds", JSONArray().put(inbound))
-            .put("outbounds", JSONArray().put(proxy).put(direct).put(block))
-            .put("routing", JSONObject().put("domainStrategy", "AsIs").put("rules", rules))
+            .put("outbounds", JSONArray().put(proxy).put(dnsOut).put(direct).put(block))
+            .put("routing", JSONObject().put("domainStrategy", "IPIfNonMatch").put("rules", rules))
             .toString()
     }
 
