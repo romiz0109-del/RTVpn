@@ -3,7 +3,9 @@ package com.rt.vpn
 import android.app.*
 import android.content.Context
 import android.content.Intent
-import android.net.*
+import android.net.TrafficStats
+import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
@@ -41,7 +43,6 @@ class VpnTunnel : VpnService() {
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
-    private var netCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") {
@@ -53,40 +54,15 @@ class VpnTunnel : VpnService() {
             acquireLock()
             thread { connect() }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun acquireLock() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SEREN::VpnLock").apply {
-                acquire(60 * 60 * 1000L)
+                acquire(120 * 60 * 1000L)
             }
-        } catch (_: Exception) {}
-    }
-
-    private fun bindToPhysicalNetwork() {
-        try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                val active = cm.activeNetwork
-                if (active != null) {
-                    setUnderlyingNetworks(arrayOf(active))
-                }
-            }
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                .build()
-            val cb = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                        try { setUnderlyingNetworks(arrayOf(network)) } catch (_: Exception) {}
-                    }
-                }
-            }
-            netCallback = cb
-            cm.registerNetworkCallback(req, cb)
         } catch (_: Exception) {}
     }
 
@@ -117,16 +93,18 @@ class VpnTunnel : VpnService() {
             val key = prefs.getString("key", "")!!.trim()
             val smartMode = prefs.getString("mode", "global") == "smart"
             val uri = Uri.parse(key)
+            val host = uri.host ?: throw IllegalArgumentException("Некорректный адрес сервера")
+
             nodeName = try {
-                uri.fragment?.let { URLDecoder.decode(it, "UTF-8") }?.takeIf { it.isNotBlank() } ?: (uri.host ?: "VLESS Node")
+                uri.fragment?.let { URLDecoder.decode(it, "UTF-8") }?.takeIf { it.isNotBlank() } ?: host
             } catch (_: Exception) {
-                uri.host ?: "VLESS Node"
+                host
             }
 
             val config = buildConfig(uri, smartMode)
             val builder = Builder()
                 .setSession("SEREN.NET")
-                .setMtu(1200)
+                .setMtu(1280)
                 .addAddress("10.10.0.2", 30)
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer("1.1.1.1")
@@ -139,7 +117,6 @@ class VpnTunnel : VpnService() {
             }
 
             tun = builder.establish() ?: throw IllegalStateException("Нет системного разрешения на VPN")
-            bindToPhysicalNetwork()
 
             go.Seq.setContext(applicationContext)
             Libv2ray.initCoreEnv(filesDir.absolutePath, "")
@@ -189,7 +166,6 @@ class VpnTunnel : VpnService() {
             .put("network", q("type", "tcp"))
             .put("security", "reality")
             .put("realitySettings", reality)
-            .put("sockopt", JSONObject().put("tcpFastOpen", false).put("tcpKeepAliveInterval", 10))
 
         if (q("type") == "ws") {
             stream.put("wsSettings", JSONObject().put("path", q("path", "/")))
@@ -211,15 +187,17 @@ class VpnTunnel : VpnService() {
             .put("tag", "tun-in")
             .put("protocol", "tun")
             .put("port", 0)
-            .put("settings", JSONObject().put("name", "xray0").put("MTU", 1200))
+            .put("settings", JSONObject().put("name", "xray0").put("MTU", 1280))
             .put("sniffing", JSONObject().put("enabled", true).put("destOverride", JSONArray().put("http").put("tls").put("quic")))
 
         val dnsConfig = JSONObject()
-            .put("servers", JSONArray().put("https://1.1.1").put("8.8.8.8"))
+            .put("tag", "dns-internal")
+            .put("servers", JSONArray().put("1.1.1.1").put("8.8.8.8"))
 
         val rules = JSONArray()
         rules.put(JSONObject().put("type", "field").put("inboundTag", JSONArray().put("tun-in")).put("port", 53).put("outboundTag", "dns-out"))
-        rules.put(JSONObject().put("type", "field").put("outboundTag", "block").put("ip", JSONArray().put("::/0")))
+        rules.put(JSONObject().put("type", "field").put("inboundTag", JSONArray().put("dns-internal")).put("outboundTag", "proxy"))
+        rules.put(JSONObject().put("type", "field").put("network", "udp").put("port", 443).put("outboundTag", "block"))
         rules.put(JSONObject().put("type", "field").put("outboundTag", "direct").put("ip", JSONArray().put("10.0.0.0/8").put("172.16.0.0/12").put("192.168.0.0/16")))
 
         if (smartMode) {
@@ -234,19 +212,12 @@ class VpnTunnel : VpnService() {
             .put("dns", dnsConfig)
             .put("inbounds", JSONArray().put(inbound))
             .put("outbounds", JSONArray().put(proxy).put(dnsOut).put(direct).put(block))
-            .put("routing", JSONObject().put("domainStrategy", "IPIfNonMatch").put("rules", rules))
+            .put("routing", JSONObject().put("domainStrategy", "AsIs").put("rules", rules))
             .toString()
     }
 
     @Synchronized
     private fun shutdown(message: String) {
-        try {
-            netCallback?.let {
-                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-                cm.unregisterNetworkCallback(it)
-            }
-        } catch (_: Exception) {}
-        netCallback = null
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         wakeLock = null
         try { core?.stopLoop() } catch (_: Exception) {}
