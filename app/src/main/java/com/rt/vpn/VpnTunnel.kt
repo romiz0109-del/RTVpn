@@ -1,15 +1,19 @@
 package com.rt.vpn
 
 import android.app.*
+import android.content.Context
 import android.content.Intent
-import android.net.Uri
-import android.net.VpnService
+import android.net.*
+import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.system.OsConstants
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLDecoder
 import kotlin.concurrent.thread
 
 class VpnTunnel : VpnService() {
@@ -17,9 +21,27 @@ class VpnTunnel : VpnService() {
         @Volatile var state = "off"
         @Volatile var error = ""
         @Volatile var delay = 0L
+        @Volatile var since = 0L
+        @Volatile var nodeName = ""
+        @Volatile var rxBytes = 0L
+        @Volatile var txBytes = 0L
+        private var startRx = 0L
+        private var startTx = 0L
         private var core: CoreController? = null
         private var tun: ParcelFileDescriptor? = null
+
+        fun updateTraffic() {
+            if (state == "on") {
+                val curRx = TrafficStats.getTotalRxBytes()
+                val curTx = TrafficStats.getTotalTxBytes()
+                if (curRx >= startRx) rxBytes = curRx - startRx
+                if (curTx >= startTx) txBytes = curTx - startTx
+            }
+        }
     }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") {
@@ -28,33 +50,90 @@ class VpnTunnel : VpnService() {
             state = "wait"
             error = ""
             notifyUser()
+            acquireLock()
+            registerNetworkWatcher()
             thread { connect() }
         }
-        return START_NOT_STICKY
+        return START_STICKY
+    }
+
+    private fun acquireLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SEREN::VpnLock").apply {
+                acquire(60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun registerNetworkWatcher() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                        try { setUnderlyingNetworks(arrayOf(network)) } catch (_: Exception) {}
+                    }
+                }
+            }
+            netCallback = cb
+            cm.registerNetworkCallback(req, cb)
+        } catch (_: Exception) {}
     }
 
     private fun notifyUser() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel("vpn", "VPN", NotificationManager.IMPORTANCE_LOW))
-        val open = PendingIntent.getActivity(this, 0,
-            Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        startForeground(1, Notification.Builder(this, "vpn")
-            .setSmallIcon(R.drawable.icon).setContentTitle("RT-Vpn работает")
-            .setContentIntent(open).build())
+            NotificationChannel("vpn", "SEREN.NET VPN", NotificationManager.IMPORTANCE_LOW)
+        )
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this, 1, Intent(this, VpnTunnel::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = Notification.Builder(this, "vpn")
+            .setSmallIcon(R.drawable.icon)
+            .setContentTitle("SEREN.NET • Защита активна")
+            .setContentText("Протокол XTLS-Reality (Mobile/Wi-Fi)")
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "Отключить", stopIntent).build())
+            .build()
+        startForeground(1, notif)
     }
-
     @Synchronized
     private fun connect() {
         try {
-            val key = getSharedPreferences("rt", MODE_PRIVATE).getString("key", "")!!
-            val config = buildConfig(Uri.parse(key))
-            tun = Builder().setSession("RT-Vpn").setMtu(1500)
-                .addAddress("10.10.0.2", 30).addRoute("0.0.0.0", 0)
-                .addAddress("fd00::2", 126).addRoute("::", 0)
+            val prefs = getSharedPreferences("rt", MODE_PRIVATE)
+            val key = prefs.getString("key", "")!!.trim()
+            val smartMode = prefs.getString("mode", "global") == "smart"
+            val uri = Uri.parse(key)
+            nodeName = try {
+                uri.fragment?.let { URLDecoder.decode(it, "UTF-8") }?.takeIf { it.isNotBlank() } ?: (uri.host ?: "VLESS Node")
+            } catch (_: Exception) {
+                uri.host ?: "VLESS Node"
+            }
+
+            val config = buildConfig(uri, smartMode)
+            val builder = Builder()
+                .setSession("SEREN.NET")
+                .setMtu(1280)
+                .addAddress("10.10.0.2", 30)
+                .addRoute("0.0.0.0", 0)
                 .addDnsServer("1.1.1.1")
+                .addDnsServer("8.8.8.8")
+                .allowFamily(OsConstants.AF_INET)
                 .addDisallowedApplication(packageName)
-                .establish() ?: throw IllegalStateException("Нет разрешения на VPN")
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+
+            tun = builder.establish() ?: throw IllegalStateException("Нет системного разрешения на VPN")
+
             go.Seq.setContext(applicationContext)
             Libv2ray.initCoreEnv(filesDir.absolutePath, "")
             val controller = Libv2ray.newCoreController(object : CoreCallbackHandler {
@@ -64,19 +143,25 @@ class VpnTunnel : VpnService() {
             })
             core = controller
             controller.startLoop(config, tun!!.fd)
+            startRx = TrafficStats.getTotalRxBytes()
+            startTx = TrafficStats.getTotalTxBytes()
+            rxBytes = 0L
+            txBytes = 0L
+            since = System.currentTimeMillis()
+            state = "on"
+
             delay = try {
                 controller.measureDelay("https://gstatic.com")
             } catch (_: Exception) {
                 0L
             }
-            state = "on"
         } catch (e: Exception) {
             val msg = e.message ?: e.javaClass.simpleName
             shutdown("Ошибка: $msg")
         }
     }
 
-    private fun buildConfig(u: Uri): String {
+    private fun buildConfig(u: Uri, smartMode: Boolean): String {
         fun q(name: String, other: String = "") = u.getQueryParameter(name) ?: other
         val vlessSettings = JSONObject()
             .put("address", u.host)
@@ -97,6 +182,7 @@ class VpnTunnel : VpnService() {
             .put("network", q("type", "tcp"))
             .put("security", "reality")
             .put("realitySettings", reality)
+            .put("sockopt", JSONObject().put("tcpFastOpen", true).put("tcpKeepAliveInterval", 15))
 
         if (q("type") == "ws") {
             stream.put("wsSettings", JSONObject().put("path", q("path", "/")))
@@ -110,30 +196,50 @@ class VpnTunnel : VpnService() {
             .put("settings", vlessSettings)
             .put("streamSettings", stream)
 
+        val direct = JSONObject().put("protocol", "freedom").put("tag", "direct")
+        val block = JSONObject().put("protocol", "blackhole").put("tag", "block")
+
         val inbound = JSONObject()
             .put("tag", "tun-in")
             .put("protocol", "tun")
             .put("port", 0)
-            .put("settings", JSONObject().put("name", "xray0").put("MTU", 1500))
+            .put("settings", JSONObject().put("name", "xray0").put("MTU", 1280))
 
-        val block = JSONObject().put("protocol", "blackhole").put("tag", "block")
-        val rule = JSONObject().put("type", "field").put("outboundTag", "block")
-            .put("ip", JSONArray().put("::/0"))
+        val rules = JSONArray()
+        rules.put(JSONObject().put("type", "field").put("outboundTag", "block").put("ip", JSONArray().put("::/0")))
+        rules.put(JSONObject().put("type", "field").put("outboundTag", "direct").put("ip", JSONArray().put("10.0.0.0/8").put("172.16.0.0/12").put("192.168.0.0/16")))
+
+        if (smartMode) {
+            rules.put(
+                JSONObject().put("type", "field").put("outboundTag", "direct")
+                    .put("domain", JSONArray().put("regexp:.*\\.ru$").put("regexp:.*\\.xn--p1ai$"))
+            )
+        }
 
         return JSONObject()
             .put("log", JSONObject().put("loglevel", "warning"))
             .put("inbounds", JSONArray().put(inbound))
-            .put("outbounds", JSONArray().put(proxy).put(block))
-            .put("routing", JSONObject().put("rules", JSONArray().put(rule)))
+            .put("outbounds", JSONArray().put(proxy).put(direct).put(block))
+            .put("routing", JSONObject().put("domainStrategy", "AsIs").put("rules", rules))
             .toString()
     }
 
     @Synchronized
     private fun shutdown(message: String) {
+        try {
+            netCallback?.let {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.unregisterNetworkCallback(it)
+            }
+        } catch (_: Exception) {}
+        netCallback = null
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+        wakeLock = null
         try { core?.stopLoop() } catch (_: Exception) {}
         try { tun?.close() } catch (_: Exception) {}
         core = null
         tun = null
+        since = 0L
         error = message
         state = "off"
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -141,6 +247,6 @@ class VpnTunnel : VpnService() {
     }
 
     override fun onRevoke() {
-        thread { shutdown("VPN отключён системой") }
+        thread { shutdown("Туннель остановлен системой") }
     }
 }
