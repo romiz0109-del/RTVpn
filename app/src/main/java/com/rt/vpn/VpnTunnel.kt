@@ -78,16 +78,13 @@ class VpnTunnel : VpnService() {
 
     private fun buildConfig(u: Uri): String {
         fun q(name: String, other: String = "") = u.getQueryParameter(name) ?: other
-        val user = JSONObject()
+        val vlessSettings = JSONObject()
+            .put("address", u.host)
+            .put("port", u.port)
             .put("id", u.userInfo)
             .put("encryption", "none")
         val flow = q("flow")
-        if (flow.isNotEmpty()) user.put("flow", flow)
-
-        val server = JSONObject()
-            .put("address", u.host)
-            .put("port", u.port)
-            .put("users", JSONArray().put(user))
+        if (flow.isNotEmpty()) vlessSettings.put("flow", flow)
 
         val reality = JSONObject()
             .put("serverName", q("sni", u.host!!))
@@ -110,7 +107,7 @@ class VpnTunnel : VpnService() {
         val proxy = JSONObject()
             .put("tag", "proxy")
             .put("protocol", "vless")
-            .put("settings", JSONObject().put("vnext", JSONArray().put(server)))
+            .put("settings", vlessSettings)
             .put("streamSettings", stream)
 
         val inbound = JSONObject()
